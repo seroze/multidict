@@ -63,16 +63,15 @@ back `a, b, a`, not `a, a, b`. Header order is meaningful on the wire, so this
 matches the real library. The cost is O(n) lookups, which is the right trade
 for header-sized collections.
 
-**Key comparison happens in exactly one place.** `MultiDict._find(key)` yields
-the indices of matching entries, and `__getitem__`, `getall`, `__contains__`,
-`pop`, `popall`, and `__delitem__` are all written in terms of it. Comparison
-itself routes through the `_norm(key)` hook, which is the identity function in
-the base class. That makes the case-insensitive variant four lines:
+**Key comparison happens in exactly one place.** It lives in the storage
+backend behind `find(key)` / `find_first(key)`, and `__getitem__`, `getall`,
+`__contains__`, `pop`, `popall`, and `__delitem__` are all written in terms of
+those two calls. Case folding is a property of the storage, set by a single
+class attribute, which makes the case-insensitive variant one line:
 
 ```python
 class CIMultiDict(MultiDict):
-    def _norm(self, key: str) -> str:
-        return key.lower()
+    _case_insensitive = True
 ```
 
 Keys are stored exactly as the caller spelled them and only *compared*
@@ -86,25 +85,64 @@ onto a class advertised as read-only. A proxy is a live *view*, not a snapshot:
 changes to the underlying multidict are visible through it. Use `copy()` for a
 detached, mutable snapshot — it returns the same concrete type it wrapped.
 
+## Rust backend
+
+`storage.py` defines the backend interface and a pure-Python `ListStorage`;
+`rust/` implements the same interface as `RustStorage` via
+[PyO3](https://pyo3.rs). The backend is chosen once at import time, falling
+back to Python when the extension is not built.
+
+Only *storage* is in Rust — the flat pair list, the scan, and the cached
+normalized keys. The whole public API, `update`'s replace-in-place bookkeeping,
+and every `KeyError`-vs-default rule stay in Python, so the semantics are
+defined in exactly one place and the two backends cannot drift.
+
+The interface is deliberately coarse. `find` returns *all* matching indices in
+one call, and case folding lives inside the backend rather than being passed in
+as a callback — a Python function invoked once per stored key from Rust would
+cost more than it saves.
+
+Measured speedup over the pure-Python backend:
+
+| items | construction | `md[key]` | `getall(key)` |
+|---|---|---|---|
+| 8 (typical headers) | 1.20x | 2.45x | 1.88x |
+| 40 | 1.08x | 2.31x | 2.18x |
+| 1000 | 1.20x | 2.33x | 2.48x |
+
+Roughly 2x on lookups and little on construction — the honest result for a
+container this small, where per-call FFI overhead eats much of the win. The
+scan itself is far faster in Rust; crossing the boundary is what costs.
+
 ## Development
 
-Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.12+, [uv](https://docs.astral.sh/uv/), and a Rust toolchain
+(`cargo`) to build the extension.
 
 ```bash
-uv sync           # create .venv and install the package in editable mode
-uv run pytest     # 148 tests
+uv sync           # create .venv, build the Rust extension, install editable
+uv run pytest     # 296 tests -- the whole suite, once per backend
+```
+
+`tests/conftest.py` swaps the backend per test, so every test runs against both
+implementations and any divergence fails by name. To force the pure-Python
+backend outside the tests:
+
+```bash
+MULTIDICT_NO_EXTENSIONS=1 uv run python
 ```
 
 ## Status
 
-Working: all four classes, with tests covering construction, lookup, mutation,
-`update` semantics, equality, the live-view behavior of proxies, and case
-folding.
+Working: all four classes on either backend, with tests covering construction,
+lookup, mutation, `update` semantics, equality, the live-view behavior of
+proxies, and case folding.
 
 Not done:
 
-- `storage.py` is an empty placeholder. `_find` is the seam an indexed backend
-  would replace to get O(1) lookups instead of linear scans.
-- No `istr`-style key interning; `CIMultiDict` calls `.lower()` on every stored
-  key during a scan rather than caching a folded form.
-- No Rust or C backend, no type stubs, no benchmarks.
+- Lookups are still linear scans in both backends. An index from normalized key
+  to positions would make them O(1); `find` is the only method that would change.
+- No published wheels. Installing from source needs `cargo`; without it the
+  package still works on the pure-Python backend.
+- No type stubs, and no benchmark suite in the repo (the numbers above came
+  from an ad-hoc script).

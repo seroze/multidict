@@ -3,6 +3,7 @@
 from typing import Any, Iterator, Mapping
 
 from multidict.abc import AbstractReadOnlyMultiDict
+from multidict.storage import Storage
 
 
 _MARKER = object()
@@ -22,35 +23,22 @@ class MultiDict(AbstractReadOnlyMultiDict):
     know about it.
     """
 
+    #: whether keys match without regard to case; the storage backend is
+    #: built from this, and it is what makes ``CIMultiDict`` a one-liner
+    _case_insensitive: bool = False
+
+    #: the storage backend, chosen at import time (Rust when available)
+    _storage_cls = Storage
+
     def __init__(self, *args, **kwargs):
-        self._storage: list[tuple[str, Any]] = []
+        self._storage = self._storage_cls(case_insensitive=self._case_insensitive)
         self.extend(*args, **kwargs)
 
     # -- key handling ----------------------------------------------------
 
     def _norm(self, key: str) -> str:
-        """Return the form of ``key`` used for lookups and comparisons.
-
-        Identity here, so this class is case-sensitive.  ``CIMultiDict``
-        overrides it to fold case.
-        """
-        return key
-
-    def _find(self, key: str) -> Iterator[int]:
-        """Yield the index of every entry matching ``key``.
-
-        The single place key comparison happens.  Lazy, so callers that only
-        want the first match stop scanning early -- but materialize the
-        indices with ``list()`` before mutating ``_storage``.
-        """
-        key = self._norm(key)
-        for index, (k, _) in enumerate(self._storage):
-            if self._norm(k) == key:
-                yield index
-
-    def _norm_items(self) -> list[tuple[str, Any]]:
-        """Items with keys normalized, for equality checks."""
-        return [(self._norm(k), v) for k, v in self._storage]
+        """Return the form of ``key`` used for lookups and comparisons."""
+        return self._storage.norm(key)
 
     @staticmethod
     def _parse(args, kwargs) -> list[tuple[str, Any]]:
@@ -76,9 +64,10 @@ class MultiDict(AbstractReadOnlyMultiDict):
 
     def __getitem__(self, key: str) -> Any:
         """Return the *first* value for ``key``."""
-        for index in self._find(key):
-            return self._storage[index][1]
-        raise KeyError(key)
+        index = self._storage.find_first(key)
+        if index < 0:
+            raise KeyError(key)
+        return self._storage.value_at(index)
 
     def get(self, key: str, default: Any = None) -> Any:
         try:
@@ -99,7 +88,7 @@ class MultiDict(AbstractReadOnlyMultiDict):
 
         The list is new, the values inside it are the originals.
         """
-        values = [self._storage[index][1] for index in self._find(key)]
+        values = [self._storage.value_at(i) for i in self._storage.find(key)]
         if values:
             return values
         if default is _MARKER:
@@ -107,7 +96,7 @@ class MultiDict(AbstractReadOnlyMultiDict):
         return default
 
     def __contains__(self, key: str) -> bool:
-        return any(True for _ in self._find(key))
+        return self._storage.find_first(key) >= 0
 
     def __len__(self) -> int:
         return len(self._storage)
@@ -117,39 +106,39 @@ class MultiDict(AbstractReadOnlyMultiDict):
         return iter(self.keys())
 
     def keys(self) -> list[str]:
-        return [k for k, _ in self._storage]
+        return self._storage.keys()
 
     def values(self) -> list[Any]:
-        return [v for _, v in self._storage]
+        return self._storage.values()
 
     def items(self) -> list[tuple[str, Any]]:
-        return list(self._storage)
+        return self._storage.items()
 
     def copy(self) -> "MultiDict":
-        return self.__class__(self._storage)
+        return self.__class__(self.items())
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, MultiDict):
             # a case-sensitive dict is never equal to a case-insensitive one,
             # even when their contents happen to line up
-            if type(self)._norm is not type(other)._norm:
+            if self._case_insensitive != other._case_insensitive:
                 return False
-            return self._norm_items() == other._norm_items()
+            return self._storage.normed_items() == other._storage.normed_items()
         if isinstance(other, Mapping):
-            return self._norm_items() == [
+            return self._storage.normed_items() == [
                 (self._norm(k), v) for k, v in other.items()
             ]
         return NotImplemented
 
     def __repr__(self) -> str:
-        body = ", ".join(f"{k!r}: {v!r}" for k, v in self._storage)
+        body = ", ".join(f"{k!r}: {v!r}" for k, v in self.items())
         return f"<{self.__class__.__name__}({body})>"
 
     # -- mutation --------------------------------------------------------
 
     def add(self, key: str, value: Any) -> None:
         """Append ``value`` under ``key``, keeping any values already there."""
-        self._storage.append((key, value))
+        self._storage.append(key, value)
 
     def extend(self, *args, **kwargs) -> None:
         """Add every pair from the argument, keeping existing values."""
@@ -174,7 +163,7 @@ class MultiDict(AbstractReadOnlyMultiDict):
 
         used: dict[str, int] = dict.fromkeys(pending, 0)
         storage: list[tuple[str, Any]] = []
-        for key, value in self._storage:
+        for key, value in self.items():
             norm_key = self._norm(key)
             bucket = pending.get(norm_key)
             if bucket is None:
@@ -195,7 +184,7 @@ class MultiDict(AbstractReadOnlyMultiDict):
                 storage.append((key, value))
             seen[norm_key] += 1
 
-        self._storage = storage
+        self._storage.replace(storage)
 
     def __setitem__(self, key: str, value: Any) -> None:
         """Drop every value for ``key`` and store ``value`` instead."""
@@ -215,8 +204,9 @@ class MultiDict(AbstractReadOnlyMultiDict):
 
     def pop(self, key: str, default: Any = _MARKER) -> Any:
         """Remove and return the first value for ``key``."""
-        for index in self._find(key):
-            return self._storage.pop(index)[1]
+        index = self._storage.find_first(key)
+        if index >= 0:
+            return self._storage.pop_at(index)
         if default is _MARKER:
             raise KeyError(key)
         return default
@@ -225,21 +215,20 @@ class MultiDict(AbstractReadOnlyMultiDict):
 
     def popall(self, key: str, default: Any = _MARKER) -> list[Any]:
         """Remove ``key`` entirely and return all of its values."""
-        indices = list(self._find(key))  # materialize before mutating
+        indices = self._storage.find(key)
         if not indices:
             if default is _MARKER:
                 raise KeyError(key)
             return default
-        values = [self._storage[index][1] for index in indices]
-        for index in reversed(indices):  # back-to-front keeps indices valid
-            del self._storage[index]
+        values = [self._storage.value_at(i) for i in indices]
+        self._storage.remove_at(indices)
         return values
 
     def popitem(self) -> tuple[str, Any]:
         """Remove and return the most recently added pair."""
-        if not self._storage:
+        if not len(self._storage):
             raise KeyError("empty multidict")
-        return self._storage.pop()
+        return self._storage.pop_last()
 
     def clear(self) -> None:
         self._storage.clear()
@@ -253,5 +242,4 @@ class CIMultiDict(MultiDict):
     matching is case-folded.
     """
 
-    def _norm(self, key: str) -> str:
-        return key.lower()
+    _case_insensitive = True
