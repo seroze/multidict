@@ -14,3 +14,7 @@ wheels/
 
 # Rust build artifacts
 rust/target/
+
+# Compiled extension, built by maturin into the package dir
+*.so
+*.pyd
