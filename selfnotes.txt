@@ -1,0 +1,15 @@
+This library is similar to Multidict under aiolibs, which is used for having multiple values associated with same key for http usecases 
+
+Things to keep in mind 
+ - same key can have multiple values
+ - getall() returns a new list with contents pointing to the original list (this is the convention followed by all python libraries)
+ - we can optimize this to have a rust backend 
+ - there are 4 types of dicts 
+    - multidict
+    - multidictProxy (read only version of multidict)
+    - caseInsensitiveMultiDict
+    - caseInsensitiveMultiDictProxy (read only version of multidict)
+
+- for class hierarchy i plan to have a ReadOnlyMultiDict abstract class and have concrete implmenetations for multidict and multidict proxy 
+- 
+    One design choice worth flagging: your skeleton had self._storage = {}, but a dict-of-lists groups items by key, so items() would report a, a, b for an a, b, a insertion sequence. Since you're mirroring aiolibs' multidict (and HTTP headers care about wire order), I made _storage a flat list[tuple[str, Any]] instead — true insertion order, at the cost of O(n) lookups. That's what the C implementation does too, and it's fine for header-sized collections. Say the word if you'd rather have the dict-of-lists for O(1) getall.
